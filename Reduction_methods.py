@@ -499,7 +499,7 @@ def pelvis_regis(rebuild_path, right_list_cla, left_list_cla):
 
 
 def pelvis_regis_polylist(frag_dict, template_mode='mirror', face_refine=True,
-                          ssm=None, ssm_pc=10):
+                          ssm=None, ssm_pc=10, anchor='reference'):
     """
     直接在碎片网格上执行论文 Stage II 复位，返回每个碎片的 4x4 变换。
 
@@ -508,12 +508,16 @@ def pelvis_regis_polylist(frag_dict, template_mode='mirror', face_refine=True,
 
     Args:
         template_mode: 健侧模板构造方式
-            'mirror'  → 论文原始做法，直接镜像健侧
-            'ssm'     → 镜像定位 + 群体平均形状（SSM 只做刚体拟合，消融用）
-            'hybrid'  → 镜像模板投影到单侧髂骨 SSM 形状空间（mirror + SSM）
+            'mirror'   → 论文原始做法，直接镜像健侧
+            'ssm'      → 镜像定位 + 群体平均形状（SSM 只做刚体拟合，消融用）
+            'hybrid'   → 镜像模板投影到单侧髂骨 SSM 形状空间（mirror + SSM）
+            'ssm_main' → 双侧骨折：用患侧主骨块拟合 SSM 合成该侧完整模板
         face_refine: 是否执行断面精配准
         ssm: ssm_hemi.HemiSSM 实例，template_mode 非 'mirror' 时必需
-        ssm_pc: hybrid 模式使用的主成分个数
+        ssm_pc: SSM 模式使用的主成分个数
+        anchor: 'reference' 表示把输出锚定到患侧参考骨块（最大块保持原位，
+                与临床"以稳定骨块为基准"及 GT 参考碎片的定义一致）；
+                'none' 表示保留与模板对齐后的绝对位姿（论文原始输出）
 
     Returns:
         transforms: {frag_id: 4x4}，把碎片从骨折位姿映射到复位位姿
@@ -540,31 +544,43 @@ def pelvis_regis_polylist(frag_dict, template_mode='mirror', face_refine=True,
         raise ValueError("健侧没有完整骨块，无法镜像复位")
 
     fractured.sort(key=lambda t: t[1].GetNumberOfPoints(), reverse=True)
-    model_poly_list = [p for _, p in model]
     sacrum_poly_list = [p for _, p in sacrum]
 
     ptclist = [single_ptc(p) for _, p in fractured]
-    model_ptc = stl2ptd_onefile(model_poly_list)
     sacrum_ptc = stl2ptd_onefile(sacrum_poly_list)
 
     # 1) 骶骨对称面估计（迭代）
     ma1, trans_ma = trans_sacrum_ptc(sacrum_ptc, sacrum_poly_list)
 
-    # 2) 健侧镜像模板
-    model_sym = copy.deepcopy(model_ptc)
-    model_sym.transform(ma1)
-    model_sym.transform(trans_ma)
-
-    # 2b) SSM 形状先验：镜像模板已落在患侧位置，再注入单侧髂骨统计形状先验。
-    #     模板必须保持稠密（RANSAC 粗配准与断面提取依赖稠密表面点云），
-    #     因此把 SSM 实例的位移场平滑叠加回稠密模板，而不是直接替换点云。
-    if template_mode in ('ssm', 'hybrid'):
+    if template_mode == 'ssm_main':
+        # 双侧骨折：对侧不完整，不能用镜像。以患侧最大主骨块定姿，
+        # 由单侧髂骨 SSM 补全缺失的髂骨翼/髋臼部分，合成该侧完整模板。
         if ssm is None:
-            raise ValueError(f"template_mode='{template_mode}' 需要传入 ssm 模型")
-        n_pc = 0 if template_mode == 'ssm' else ssm_pc
-        refined = ssm.apply_to_dense(np.asarray(model_sym.points), n_pc=n_pc)
-        model_sym.points = o3d.utility.Vector3dVector(
-            np.ascontiguousarray(refined, dtype=np.float64))
+            raise ValueError("template_mode='ssm_main' 需要传入 ssm 模型")
+        main_ptc = ptclist[0]
+        fitted = ssm.fit(np.asarray(main_ptc.points), n_pc=ssm_pc)
+        model_sym = o3d.geometry.PointCloud(
+            o3d.utility.Vector3dVector(np.ascontiguousarray(fitted, dtype=np.float64)))
+        model_poly_list = []   # 合成模板无需并入输出
+    else:
+        model_poly_list = [p for _, p in model]
+        model_ptc = stl2ptd_onefile(model_poly_list)
+
+        # 2) 健侧镜像模板
+        model_sym = copy.deepcopy(model_ptc)
+        model_sym.transform(ma1)
+        model_sym.transform(trans_ma)
+
+        # 2b) SSM 形状先验：镜像模板已落在患侧位置，再注入单侧髂骨统计形状先验。
+        #     模板必须保持稠密（RANSAC 粗配准与断面提取依赖稠密表面点云），
+        #     因此把 SSM 实例的位移场平滑叠加回稠密模板，而不是直接替换点云。
+        if template_mode in ('ssm', 'hybrid'):
+            if ssm is None:
+                raise ValueError(f"template_mode='{template_mode}' 需要传入 ssm 模型")
+            n_pc = 0 if template_mode == 'ssm' else ssm_pc
+            refined = ssm.apply_to_dense(np.asarray(model_sym.points), n_pc=n_pc)
+            model_sym.points = o3d.utility.Vector3dVector(
+                np.ascontiguousarray(refined, dtype=np.float64))
 
     # 3) 患侧碎片逐个镜像粗配准（按体积/点数降序）
     #    多假设取优 + 以已归位大碎片的位姿作为局部 ICP 初值，抑制小碎片的
@@ -588,6 +604,14 @@ def pelvis_regis_polylist(frag_dict, template_mode='mirror', face_refine=True,
             tra_matrix[k] = np.matmul(tra_matrix[k], np.asarray(icp_ma, dtype=np.float64))
 
     transforms = {fractured[k][0]: tra_matrix[k] for k in range(len(fractured))}
+
+    # 5) 输出锚定：临床复位以稳定骨块（最大块）为基准，参考骨块保持原位。
+    #    未锚定时整侧会带着约 5 mm 的模板对齐偏移，属可消除的系统误差。
+    if anchor == 'reference':
+        T_anchor = np.linalg.inv(tra_matrix[0])
+        for k, (fid, poly) in enumerate(fractured):
+            transforms[fid] = T_anchor @ tra_matrix[k]
+            trans_polydata(poly, T_anchor)
 
     appendfilter = vtk.vtkAppendPolyData()
     for _, poly in fractured:

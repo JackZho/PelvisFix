@@ -93,7 +93,7 @@ def is_eligible(objs, gt):
 
 
 def run_case(case_id, template_mode='mirror', face_refine=True, ssm=None,
-             ssm_pc=10, gauge='none'):
+             ssm_pc=10, gauge='none', anchor='reference'):
     objs, gt = T.load_case(case_id)
     if template_mode != 'mirror' and ssm is None:
         raise ValueError(f"template_mode='{template_mode}' 需要 SSM 模型")
@@ -103,7 +103,7 @@ def run_case(case_id, template_mode='mirror', face_refine=True, ssm=None,
     start = time.time()
     transforms, _ = pelvis_regis_polylist(
         frag_dict, template_mode=template_mode, face_refine=face_refine,
-        ssm=ssm, ssm_pc=ssm_pc)
+        ssm=ssm, ssm_pc=ssm_pc, anchor=anchor)
     elapsed = time.time() - start
 
     moved = [fid for fid, m in gt.items() if not np.allclose(m, np.eye(4), atol=1e-6)]
@@ -156,9 +156,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--cases', nargs='+', default=['all'])
     parser.add_argument('--limit', type=int, default=0)
-    parser.add_argument('--template', choices=['mirror', 'ssm', 'hybrid'],
+    parser.add_argument('--template', choices=['mirror', 'ssm', 'hybrid', 'ssm_main'],
                         default='mirror',
-                        help='健侧模板构造方式（消融）')
+                        help='健侧模板构造方式（消融）；ssm_main 用于双侧骨折')
+    parser.add_argument('--anchor', choices=['reference', 'none'], default='none',
+                        help='输出锚定：none=保留与模板对齐后的绝对位姿（默认，'
+                             '实测优于锚定），reference=最大骨块保持原位')
     parser.add_argument('--no-face-refine', action='store_true',
                         help='关闭断面精配准')
     parser.add_argument('--ssm-path', default='output/ssm_hemi/pelvic_hemi_ssm.npz')
@@ -213,7 +216,7 @@ def main():
         try:
             row = run_case(cid, template_mode=args.template,
                            face_refine=face_refine, ssm=ssm, ssm_pc=args.ssm_pc,
-                           gauge=args.gauge)
+                           gauge=args.gauge, anchor=args.anchor)
             if args.eligible_only and not row['eligible']:
                 continue
             print(f"{cid}: ok  moved={row['n_gt_moved']} handled={row['n_handled']} "
