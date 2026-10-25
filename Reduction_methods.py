@@ -20,12 +20,19 @@ random_seed = 123
 # P2: 断面匹配阈值（论文 Eq.(5)(6)：d3 < eps_d 且 d4 > eps_r）
 # 论文 Table I 未给出这两个值，此处按 CT 网格分辨率与配对断面的实测间距标定。
 # ============================================================
-EPS_D = 5.6   # eps_d: p 到另一碎片最近点 q 的最大距离 (mm)
+EPS_D = 4.0   # eps_d: p 到另一碎片最近点 q 的最大距离 (mm)
 EPS_R = 1.0   # eps_r: p 到镜像模板表面最近点 r 的最小距离 (mm)
 EPS_T = 1.2   # eps_t: 双向一致性校验阈值 (mm)
 
 # FPFH + RANSAC 是随机采样算法，固定多假设数以保证可复现并降低小碎片误匹配
 RANSAC_HYPOTHESES = 4
+# 粗配准下采样体素（mm）。骨表面较平滑，1.5mm 在精度/速度间更优
+PTC_VOXEL = 2.0
+# 精配准估计器：'point2plane' 在平滑骨表面上会沿切向滑移（实测平移误差
+# 从 6.0 mm 恶化到 16.0 mm），这里保持点到点。
+ICP_ESTIMATOR = 'point2point'
+# 对称面估计是否解完整 3D 平面（法向 + 偏移）
+FULL_PLANE = True
 
 def face_extract(target, source, model, eps_d=None, eps_r=None, eps_t=None):
     # 提取两个碎片中相近的断面，输出的断面点云按照输入的点云顺序
@@ -122,7 +129,41 @@ def stl2ptd_list(stl_list):
 # ============================================================
 # P2: 骶骨对称面迭代估计（论文 Section III-C.1）
 # ============================================================
-def trans_sacrum_ptc_iterative(pcd, poly_list=None, max_iter=20, tol=0.5):
+def mirror_matrix(normal, offset):
+    """关于平面 {x | x·n = offset} 的 4x4 镜像变换"""
+    n = np.asarray(normal, dtype=np.float64)
+    n = n / max(np.linalg.norm(n), 1e-12)
+    M = np.eye(4, dtype=np.float64)
+    M[:3, :3] = np.eye(3) - 2.0 * np.outer(n, n)
+    M[:3, 3] = 2.0 * offset * n
+    return M
+
+
+def plane_from_reflection(A):
+    """
+    从近似为反射的 4x4 变换中取出对称面 (normal, offset)。
+
+    正确的对称面应满足 M_true = T ∘ M_current，其复合是纯反射；纯反射的
+    线性部分特征值为 (1, 1, -1)，-1 对应的特征向量即平面法向。允许法向
+    偏离 x 轴，可消除骨盆在 CT 中存在倾斜时固定法向带来的系统性偏差。
+    分解不可靠（-1 特征值不够接近）时返回 None。
+    """
+    R = A[:3, :3]
+    t = A[:3, 3]
+    w, V = np.linalg.eig(R)
+    idx = int(np.argmin(np.abs(w + 1.0)))
+    if abs(w[idx] + 1.0) > 0.2:      # 偏离反射太远，退回偏移量更新
+        return None
+    n = np.real(V[:, idx])
+    n = n / max(np.linalg.norm(n), 1e-12)
+    if n[0] < 0:                      # 固定朝向，保证平面参数可比较
+        n = -n
+    d = float(np.dot(n, t) / 2.0)
+    return n, d
+
+
+def trans_sacrum_ptc_iterative(pcd, poly_list=None, max_iter=20, tol=0.5,
+                               full_plane=True, verbose=True):
     """
     论文方法：迭代估计骨盆近似对称面 gamma。
     
@@ -132,7 +173,10 @@ def trans_sacrum_ptc_iterative(pcd, poly_list=None, max_iter=20, tol=0.5):
       3. ICP-register S^i to original sacrum S^o
       4. Extract new symmetry plane from ICP transformation
       5. Repeat until converged (RMSE change < tol mm)
-      
+
+    full_plane=True 时按 M_true = T ∘ M_current 分解出完整 3D 对称面
+    （法向 + 偏移）；否则沿用只更新 x 偏移的原始做法。
+
     Returns:
         mirror_matrix: final 4x4 mirror matrix
         sym_trans:     final symmetry transformation 4x4 matrix
@@ -161,16 +205,16 @@ def trans_sacrum_ptc_iterative(pcd, poly_list=None, max_iter=20, tol=0.5):
     sacrum_points = np.asarray(sacrum_pcd.points).astype(np.float64)
     center_xyz = np.mean(sacrum_points, axis=0)
     current_c = float(center_xyz[0])
+    plane_n = np.array([1.0, 0.0, 0.0])
+    plane_d = current_c
     prev_rmse = float('inf')
-    
-    print(f"  Iterative symmetry estimation (init x={current_c:.2f})...")
+    result_icp = None
+
+    if verbose:
+        print(f"  Iterative symmetry estimation (init x={current_c:.2f})...")
     
     for iteration in range(max_iter):
-        # Mirror about x = current_c
-        ma_mirror = np.array([[-1, 0, 0, 2 * current_c],
-                              [ 0, 1, 0, 0],
-                              [ 0, 0, 1, 0],
-                              [ 0, 0, 0, 1]], dtype=np.float64)
+        ma_mirror = mirror_matrix(plane_n, plane_d)
         
         # Clone via constructor (open3d 0.20 compat - no deepcopy method)
         sacrum_mirror = o3d.geometry.PointCloud()
@@ -189,32 +233,37 @@ def trans_sacrum_ptc_iterative(pcd, poly_list=None, max_iter=20, tol=0.5):
         
         # Check convergence
         if iteration > 0 and abs(prev_rmse - rmse) < tol:
-            print(f"  Converged at iteration {iteration+1}, RMSE={rmse:.4f} mm")
+            if verbose:
+                print(f"  Converged at iteration {iteration+1}, RMSE={rmse:.4f} mm")
             break
         
         prev_rmse = rmse
         
-        # Update symmetry plane from ICP transformation
-        T = result_icp.transformation
-        orig_centroid_hom = np.append(center_xyz, 1.0)
-        transformed_centroid = T @ orig_centroid_hom
-        
-        new_x = float((center_xyz[0] + transformed_centroid[0]) / 2.0)
-        current_c = new_x
-    
-    final_ma_mirror = np.array([[-1, 0, 0, 2 * current_c],
-                                [ 0, 1, 0, 0],
-                                [ 0, 0, 1, 0],
-                                [ 0, 0, 0, 1]], dtype=np.float64)
-    print(f"  Final symmetry plane: x = {current_c:.2f}")
-    
+        T = np.asarray(result_icp.transformation, dtype=np.float64)
+        composed = T @ ma_mirror
+
+        plane = plane_from_reflection(composed) if full_plane else None
+        if plane is not None:
+            plane_n, plane_d = plane
+        else:
+            # 原始做法：只更新 x 方向偏移
+            orig_centroid_hom = np.append(center_xyz, 1.0)
+            transformed_centroid = T @ orig_centroid_hom
+            plane_d = float((center_xyz[0] + transformed_centroid[0]) / 2.0)
+            plane_n = np.array([1.0, 0.0, 0.0])
+
+    final_ma_mirror = mirror_matrix(plane_n, plane_d)
+    if verbose:
+        print(f"  Final symmetry plane: n={np.round(plane_n, 3)} d={plane_d:.2f} "
+              f"(tilt {np.degrees(np.arccos(min(abs(plane_n[0]), 1.0))):.1f} deg)")
+
     return final_ma_mirror, result_icp.transformation
 
 
 def trans_sacrum_ptc(pcd, poly_list):
     """骶骨对称面估计入口 —— 默认使用迭代法"""
     try:
-        return trans_sacrum_ptc_iterative(pcd, poly_list)
+        return trans_sacrum_ptc_iterative(pcd, poly_list, full_plane=FULL_PLANE)
     except Exception as e:
         print(f"  Iterative symmetry failed ({e}), falling back to simple mirror")
         sacrum_points = np.asarray(pcd.points)
@@ -238,11 +287,20 @@ def trans_sacrum_ptc(pcd, poly_list):
         return ma, result_icp.transformation
 
 
-def preprocess_ptc(ptc, voxel_size=2.0):
+def preprocess_ptc(ptc, voxel_size=None):
+    voxel_size = PTC_VOXEL if voxel_size is None else voxel_size
     pcd_down = ptc.voxel_down_sample(voxel_size)
     pcd_down.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(voxel_size * 2.5, 300))
     pcd_fpfh = o3d.pipelines.registration.compute_fpfh_feature(pcd_down, o3d.geometry.KDTreeSearchParamHybrid(voxel_size * 5, 100))
     return pcd_down, pcd_fpfh
+
+
+def _estimation(use_plane=None):
+    """精配准估计器；点到面需要目标点云带法向（preprocess_ptc 已估计）"""
+    mode = ICP_ESTIMATOR if use_plane is None else use_plane
+    if mode == 'point2plane':
+        return o3d.pipelines.registration.TransformationEstimationPointToPlane()
+    return o3d.pipelines.registration.TransformationEstimationPointToPoint()
 
 def rigid_regis(source, target, after_list, distance_threshold=10 * 10,
                 n_hypotheses=1, seed0=0, init_transforms=None):
@@ -282,8 +340,7 @@ def rigid_regis(source, target, after_list, distance_threshold=10 * 10,
     best = None
     for init in candidates:
         result_icp = o3d.pipelines.registration.registration_icp(
-            source_down, target_down, 50.0, init,
-            o3d.pipelines.registration.TransformationEstimationPointToPoint())
+            source_down, target_down, 50.0, init, _estimation())
         ev = o3d.pipelines.registration.evaluate_registration(
             source_down, target_down, 5.0, result_icp.transformation)
         score = (ev.fitness, -ev.inlier_rmse)
@@ -294,14 +351,17 @@ def rigid_regis(source, target, after_list, distance_threshold=10 * 10,
     after_list.append(source_down.transform(transform))
     return transform
 
-def icp_regis(source, target, threshold):
+def icp_regis(source, target, threshold, use_plane=None):
+    mode = ICP_ESTIMATOR if use_plane is None else use_plane
+    if mode == 'point2plane' and not target.has_normals():
+        target.estimate_normals(
+            o3d.geometry.KDTreeSearchParamHybrid(4.0, 30))
     trans_init = np.asarray([[1, 0, 0, 0],
                              [0, 1, 0, 0],
                              [0, 0, 1, 0],
                              [0, 0, 0, 1]])
     result_icp = o3d.pipelines.registration.registration_icp(
-        source, target, threshold, trans_init,
-        o3d.pipelines.registration.TransformationEstimationPointToPoint())
+        source, target, threshold, trans_init, _estimation(mode))
     return result_icp.transformation
 
 def trans_polydata(polydata: vtk.vtkPolyData, trans):

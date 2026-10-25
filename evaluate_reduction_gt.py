@@ -168,12 +168,32 @@ def main():
     parser.add_argument('--gauge', choices=['none', 'estimate'], default='none',
                         help='全局对齐口径：none=直接用同一坐标系（默认），'
                              'estimate=Kabsch 估计（偏乐观，仅对照）')
+    parser.add_argument('--voxel', type=float, default=0.0,
+                        help='覆盖粗配准下采样体素（mm），0 表示用模块默认值')
+    parser.add_argument('--icp', choices=['point2point', 'point2plane'],
+                        default='point2point', help='精配准估计器')
+    parser.add_argument('--eps-d', type=float, default=0.0,
+                        help='覆盖断面匹配 eps_d（mm），0 表示用模块默认值')
+    parser.add_argument('--eps-r', type=float, default=0.0,
+                        help='覆盖断面匹配 eps_r（mm），0 表示用模块默认值')
+    parser.add_argument('--no-full-plane', action='store_true',
+                        help='对称面只更新 x 偏移（论文原始做法）')
     parser.add_argument('--output-csv', default='output/reduction_gt_eval.csv')
     parser.add_argument('--per-frag-csv', default='',
                         help='可选：输出逐碎片误差明细')
     args = parser.parse_args()
 
     face_refine = not args.no_face_refine
+
+    import Reduction_methods as RM
+    if args.voxel > 0:
+        RM.PTC_VOXEL = args.voxel
+    RM.ICP_ESTIMATOR = args.icp
+    if args.eps_d > 0:
+        RM.EPS_D = args.eps_d
+    if args.eps_r > 0:
+        RM.EPS_R = args.eps_r
+    RM.FULL_PLANE = not args.no_full_plane
 
     ssm = None
     if args.template != 'mirror':
