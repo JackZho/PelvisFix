@@ -24,6 +24,9 @@ EPS_D = 5.6   # eps_d: p 到另一碎片最近点 q 的最大距离 (mm)
 EPS_R = 1.0   # eps_r: p 到镜像模板表面最近点 r 的最小距离 (mm)
 EPS_T = 1.2   # eps_t: 双向一致性校验阈值 (mm)
 
+# FPFH + RANSAC 是随机采样算法，固定多假设数以保证可复现并降低小碎片误匹配
+RANSAC_HYPOTHESES = 4
+
 def face_extract(target, source, model, eps_d=None, eps_r=None, eps_t=None):
     # 提取两个碎片中相近的断面，输出的断面点云按照输入的点云顺序
     # None 时取模块级 EPS_* 常量，便于敏感性分析时统一覆盖
@@ -241,26 +244,55 @@ def preprocess_ptc(ptc, voxel_size=2.0):
     pcd_fpfh = o3d.pipelines.registration.compute_fpfh_feature(pcd_down, o3d.geometry.KDTreeSearchParamHybrid(voxel_size * 5, 100))
     return pcd_down, pcd_fpfh
 
-def rigid_regis(source, target, after_list, distance_threshold=10 * 10):
+def rigid_regis(source, target, after_list, distance_threshold=10 * 10,
+                n_hypotheses=1, seed0=0, init_transforms=None):
+    """
+    FPFH + RANSAC 粗配准，再用 ICP 精化。
+
+    open3d 的 RANSAC 是随机采样，同一输入多次运行会给出不同结果，对小碎片
+    甚至会翻转到镜像或错误朝向（实测同一病例旋转误差可在 23° 与 142° 之间
+    跳变）。因此这里默认固定随机种子，并支持：
+      - n_hypotheses > 1：多假设取优（按 ICP 后 5mm 内点比例）；
+      - init_transforms：额外用给定的初始位姿做一次局部 ICP（小碎片可从
+        已归位的大碎片变换出发，利用解剖连续性避免全局误匹配）。
+    """
     source_down, source_feature = preprocess_ptc(source)
     target_down, target_feature = preprocess_ptc(target)
-    result = o3d.pipelines.registration.registration_ransac_based_on_feature_matching(
-                source_down, target_down, source_feature, target_feature,
-                mutual_filter=False,
-                max_correspondence_distance=distance_threshold,
-                estimation_method=o3d.pipelines.registration.
-                TransformationEstimationPointToPoint(False),
-                ransac_n=3,
-                checkers=[o3d.pipelines.registration.CorrespondenceCheckerBasedOnEdgeLength(0.9),
-                          o3d.pipelines.registration.CorrespondenceCheckerBasedOnDistance(distance_threshold)],
-                criteria=o3d.pipelines.registration.RANSACConvergenceCriteria(
-                   1000000, 0.999))
-    threshold = 50.0
-    result_icp = o3d.pipelines.registration.registration_icp(
-        source_down, target_down, threshold, result.transformation,
-        o3d.pipelines.registration.TransformationEstimationPointToPoint())
-    after_list.append(source_down.transform(result_icp.transformation))
-    return result_icp.transformation
+
+    candidates = []
+    for h in range(max(1, n_hypotheses)):
+        o3d.utility.random.seed(int(seed0) + h)
+        result = o3d.pipelines.registration.registration_ransac_based_on_feature_matching(
+            source_down, target_down, source_feature, target_feature,
+            mutual_filter=False,
+            max_correspondence_distance=distance_threshold,
+            estimation_method=o3d.pipelines.registration.
+            TransformationEstimationPointToPoint(False),
+            ransac_n=3,
+            checkers=[o3d.pipelines.registration.CorrespondenceCheckerBasedOnEdgeLength(0.9),
+                      o3d.pipelines.registration.CorrespondenceCheckerBasedOnDistance(
+                          distance_threshold)],
+            criteria=o3d.pipelines.registration.RANSACConvergenceCriteria(
+                1000000, 0.999))
+        candidates.append(np.asarray(result.transformation))
+
+    for init in (init_transforms or []):
+        candidates.append(np.asarray(init))
+
+    best = None
+    for init in candidates:
+        result_icp = o3d.pipelines.registration.registration_icp(
+            source_down, target_down, 50.0, init,
+            o3d.pipelines.registration.TransformationEstimationPointToPoint())
+        ev = o3d.pipelines.registration.evaluate_registration(
+            source_down, target_down, 5.0, result_icp.transformation)
+        score = (ev.fitness, -ev.inlier_rmse)
+        if best is None or score > best[0]:
+            best = (score, result_icp.transformation)
+
+    transform = best[1]
+    after_list.append(source_down.transform(transform))
+    return transform
 
 def icp_regis(source, target, threshold):
     trans_init = np.asarray([[1, 0, 0, 0],
@@ -406,12 +438,22 @@ def pelvis_regis(rebuild_path, right_list_cla, left_list_cla):
     return cleanfilter.GetOutput(), polylist, frac_pcds
 
 
-def pelvis_regis_polylist(frag_dict):
+def pelvis_regis_polylist(frag_dict, template_mode='mirror', face_refine=True,
+                          ssm=None, ssm_pc=10):
     """
     直接在碎片网格上执行论文 Stage II 复位，返回每个碎片的 4x4 变换。
 
     与 pelvis_regis 的差别：跳过 Stage I 的标签体素重建，输入是
     {frag_id: vtkPolyData}（frag_id 1-100 骶骨，101-200 左髂，201-300 右髂）。
+
+    Args:
+        template_mode: 健侧模板构造方式
+            'mirror'  → 论文原始做法，直接镜像健侧
+            'ssm'     → 镜像定位 + 群体平均形状（SSM 只做刚体拟合，消融用）
+            'hybrid'  → 镜像模板投影到单侧髂骨 SSM 形状空间（mirror + SSM）
+        face_refine: 是否执行断面精配准
+        ssm: ssm_hemi.HemiSSM 实例，template_mode 非 'mirror' 时必需
+        ssm_pc: hybrid 模式使用的主成分个数
 
     Returns:
         transforms: {frag_id: 4x4}，把碎片从骨折位姿映射到复位位姿
@@ -453,20 +495,37 @@ def pelvis_regis_polylist(frag_dict):
     model_sym.transform(ma1)
     model_sym.transform(trans_ma)
 
+    # 2b) SSM 形状先验：镜像模板已落在患侧位置，再注入单侧髂骨统计形状先验。
+    #     模板必须保持稠密（RANSAC 粗配准与断面提取依赖稠密表面点云），
+    #     因此把 SSM 实例的位移场平滑叠加回稠密模板，而不是直接替换点云。
+    if template_mode in ('ssm', 'hybrid'):
+        if ssm is None:
+            raise ValueError(f"template_mode='{template_mode}' 需要传入 ssm 模型")
+        n_pc = 0 if template_mode == 'ssm' else ssm_pc
+        refined = ssm.apply_to_dense(np.asarray(model_sym.points), n_pc=n_pc)
+        model_sym.points = o3d.utility.Vector3dVector(
+            np.ascontiguousarray(refined, dtype=np.float64))
+
     # 3) 患侧碎片逐个镜像粗配准（按体积/点数降序）
+    #    多假设取优 + 以已归位大碎片的位姿作为局部 ICP 初值，抑制小碎片的
+    #    全局误匹配（实测小碎片会翻转到镜像朝向）。
     ptc_after_list = []
     tra_matrix = []
     for k in range(len(fractured)):
-        trans = rigid_regis(ptclist[k], model_sym, ptc_after_list)
+        inits = [tra_matrix[k - 1]] if (k >= 1 and tra_matrix) else None
+        trans = rigid_regis(ptclist[k], model_sym, ptc_after_list,
+                            n_hypotheses=RANSAC_HYPOTHESES, seed0=k,
+                            init_transforms=inits)
         trans_polydata(fractured[k][1], trans)
         tra_matrix.append(np.asarray(trans, dtype=np.float64))
 
     # 4) 断面精配准（从第二块开始，与已归位的碎片断面匹配）
-    for k in range(1, len(fractured)):
-        icp_ma = trans_by_face(k, ptc_after_list, model_sym)
-        ptc_after_list[k] = ptc_after_list[k].transform(icp_ma)
-        trans_polydata(fractured[k][1], icp_ma)
-        tra_matrix[k] = np.matmul(tra_matrix[k], np.asarray(icp_ma, dtype=np.float64))
+    if face_refine:
+        for k in range(1, len(fractured)):
+            icp_ma = trans_by_face(k, ptc_after_list, model_sym)
+            ptc_after_list[k] = ptc_after_list[k].transform(icp_ma)
+            trans_polydata(fractured[k][1], icp_ma)
+            tra_matrix[k] = np.matmul(tra_matrix[k], np.asarray(icp_ma, dtype=np.float64))
 
     transforms = {fractured[k][0]: tra_matrix[k] for k in range(len(fractured))}
 
