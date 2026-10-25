@@ -1,0 +1,17 @@
+# PelvisFix 项目核心依赖（Python 3.10）
+numpy
+scipy
+pandas
+scikit-learn
+matplotlib
+tqdm
+Pillow
+SimpleITK
+vtk
+open3d
+# CTPelvic1K / nnU-Net 附加依赖
+scikit-image
+medpy
+batchgenerators
+dicom2nifti
+opencv-python

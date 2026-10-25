@@ -1,0 +1,406 @@
+# coding = utf-8
+import os, copy
+import numpy as np
+import vtk
+import open3d as o3d
+import SimpleITK as sitk
+import screw_program_for_software.screw_setting as screw_setting
+import matplotlib.pyplot as plt
+from tqdm import tqdm
+
+"""
+    fracture zone identification 
+"""
+device = "cuda"  # will be overridden by torch if used
+
+random_seed = 123
+
+
+# ============================================================
+# P2: 断面匹配阈值（论文 Eq.(5)(6)：d3 < eps_d 且 d4 > eps_r）
+# 论文 Table I 未给出这两个值，此处按 CT 网格分辨率与配对断面的实测间距标定。
+# ============================================================
+EPS_D = 5.6   # eps_d: p 到另一碎片最近点 q 的最大距离 (mm)
+EPS_R = 1.0   # eps_r: p 到镜像模板表面最近点 r 的最小距离 (mm)
+EPS_T = 1.2   # eps_t: 双向一致性校验阈值 (mm)
+
+def face_extract(target, source, model, eps_d=None, eps_r=None, eps_t=None):
+    # 提取两个碎片中相近的断面，输出的断面点云按照输入的点云顺序
+    # None 时取模块级 EPS_* 常量，便于敏感性分析时统一覆盖
+    eps_d = EPS_D if eps_d is None else eps_d
+    eps_r = EPS_R if eps_r is None else eps_r
+    eps_t = EPS_T if eps_t is None else eps_t
+    # d4 > eps_r: 剔除贴在镜像模板外表面上的点，保留断面候选
+    fracture1 = display_fracture(source, model, eps_r, False)
+    fracture2 = display_fracture(target, model, eps_r, False)
+    # d3 < eps_d: 到另一碎片的最近距离足够近
+    fracture3 = display_fracture(source, target, eps_d)
+    fracture4 = display_fracture(target, source, eps_d)
+    # 双向一致性：只保留两边都被判定为断面的点
+    face1 = display_fracture(fracture4, fracture2, eps_t)
+    face2 = display_fracture(fracture3, fracture1, eps_t)
+    return face1, face2
+
+def display_fracture(source, target, dist_thres, inlier=True):
+    dists = source.compute_point_cloud_distance(target)
+    dists = np.asarray(dists)
+    ind = np.where(dists < dist_thres)[0]
+    inlier_cloud = source.select_by_index(ind)
+    outlier_cloud = source.select_by_index(ind, invert=True)
+    if inlier:
+        return inlier_cloud
+    else:
+        return outlier_cloud
+
+def single_ptc(model_poly):    
+    polydata = model_poly
+    pointsvtk = vtk.vtkPoints()
+    pointsvtk.DeepCopy(polydata.GetPoints())
+    points = np.zeros((pointsvtk.GetNumberOfPoints(), 3))
+    for n in range(pointsvtk.GetNumberOfPoints()):
+        k = np.zeros(3)
+        pointsvtk.GetPoint(n, k)
+        points[n, 0] = k[0]
+        points[n, 1] = k[1]
+        points[n, 2] = k[2]
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(points)
+    return pcd
+
+def get_mc_contour(file, setvalue):
+    contour = vtk.vtkDiscreteMarchingCubes()
+    contour.SetInputConnection(file.GetOutputPort())
+    contour.ComputeNormalsOn()
+    contour.SetValue(0, setvalue)
+    return contour
+
+def smoothing(smoothing_iterations, pass_band, feature_angle, contour):
+    vtk.vtkSmoothPolyDataFilter()
+    smoother = vtk.vtkSmoothPolyDataFilter()
+    smoother.SetInputConnection(contour.GetOutputPort())
+    smoother.SetNumberOfIterations(20)
+    smoother.SetRelaxationFactor(0.15)
+    smoother.Update()
+    return smoother
+
+def stl2ptd_onefile(stl_list):
+    ptd_list = []
+    pointsvtk = vtk.vtkPoints()
+    for i, polydata in enumerate(stl_list):
+        points_i = polydata.GetPoints()
+        for n in range(points_i.GetNumberOfPoints()):
+            k = np.zeros(3)
+            points_i.GetPoint(n, k)
+            pointsvtk.InsertNextPoint(k[0], k[1], k[2])
+    pts = np.zeros((pointsvtk.GetNumberOfPoints(), 3))
+    for n in range(pointsvtk.GetNumberOfPoints()):
+        pointsvtk.GetPoint(n, pts[n])
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(pts)
+    ptd_list.append(pcd)
+    return pcd
+
+def stl2ptd_list(stl_list):
+    ptclist = []
+    for polydata in stl_list:
+        pointsvtk = vtk.vtkPoints()
+        for n in range(polydata.GetPoints().GetNumberOfPoints()):
+            k = np.zeros(3)
+            polydata.GetPoints().GetPoint(n, k)
+            pointsvtk.InsertNextPoint(k[0], k[1], k[2])
+        pts = np.zeros((pointsvtk.GetNumberOfPoints(), 3))
+        for n in range(pointsvtk.GetNumberOfPoints()):
+            pointsvtk.GetPoint(n, pts[n])
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(pts)
+        ptclist.append(pcd)
+    return ptclist
+
+# ============================================================
+# P2: 骶骨对称面迭代估计（论文 Section III-C.1）
+# ============================================================
+def trans_sacrum_ptc_iterative(pcd, poly_list=None, max_iter=20, tol=0.5):
+    """
+    论文方法：迭代估计骨盆近似对称面 gamma。
+    
+    Steps:
+      1. Create initial random plane gamma^i (normal = CT sagittal plane normal, x-axis)
+      2. Mirror sacrum S about this plane -> S^i
+      3. ICP-register S^i to original sacrum S^o
+      4. Extract new symmetry plane from ICP transformation
+      5. Repeat until converged (RMSE change < tol mm)
+      
+    Returns:
+        mirror_matrix: final 4x4 mirror matrix
+        sym_trans:     final symmetry transformation 4x4 matrix
+    """
+    # Use STL mesh for better geometry
+    if poly_list is not None and len(poly_list) > 0:
+        appendfilter = vtk.vtkAppendPolyData()
+        for poly in poly_list:
+            appendfilter.AddInputData(poly)
+        appendfilter.Update()
+        cleanfilter = vtk.vtkCleanPolyData()
+        cleanfilter.SetInputConnection(appendfilter.GetOutputPort())
+        cleanfilter.Update()
+        cleaner = cleanfilter.GetOutput()
+        
+        pointsvtk = cleaner.GetPoints()
+        n_pts = pointsvtk.GetNumberOfPoints()
+        pts = np.zeros((n_pts, 3))
+        for n in range(n_pts):
+            pointsvtk.GetPoint(n, pts[n])
+        sacrum_pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(pts.astype(np.float32)))
+    else:
+        sacrum_pcd = pcd
+    
+    # Initial symmetry plane through centroid: x = center_x
+    sacrum_points = np.asarray(sacrum_pcd.points).astype(np.float64)
+    center_xyz = np.mean(sacrum_points, axis=0)
+    current_c = float(center_xyz[0])
+    prev_rmse = float('inf')
+    
+    print(f"  Iterative symmetry estimation (init x={current_c:.2f})...")
+    
+    for iteration in range(max_iter):
+        # Mirror about x = current_c
+        ma_mirror = np.array([[-1, 0, 0, 2 * current_c],
+                              [ 0, 1, 0, 0],
+                              [ 0, 0, 1, 0],
+                              [ 0, 0, 0, 1]], dtype=np.float64)
+        
+        # Clone via constructor (open3d 0.20 compat - no deepcopy method)
+        sacrum_mirror = o3d.geometry.PointCloud()
+        sacrum_mirror.points = o3d.utility.Vector3dVector(np.asarray(sacrum_pcd.points).copy())
+        sacrum_mirror.transform(ma_mirror)
+        
+        # ICP registration
+        threshold = 200.0
+        trans_init = np.eye(4, dtype=np.float64)
+        
+        result_icp = o3d.pipelines.registration.registration_icp(
+            sacrum_mirror, sacrum_pcd, threshold, trans_init,
+            o3d.pipelines.registration.TransformationEstimationPointToPoint())
+        
+        rmse = result_icp.inlier_rmse
+        
+        # Check convergence
+        if iteration > 0 and abs(prev_rmse - rmse) < tol:
+            print(f"  Converged at iteration {iteration+1}, RMSE={rmse:.4f} mm")
+            break
+        
+        prev_rmse = rmse
+        
+        # Update symmetry plane from ICP transformation
+        T = result_icp.transformation
+        orig_centroid_hom = np.append(center_xyz, 1.0)
+        transformed_centroid = T @ orig_centroid_hom
+        
+        new_x = float((center_xyz[0] + transformed_centroid[0]) / 2.0)
+        current_c = new_x
+    
+    final_ma_mirror = np.array([[-1, 0, 0, 2 * current_c],
+                                [ 0, 1, 0, 0],
+                                [ 0, 0, 1, 0],
+                                [ 0, 0, 0, 1]], dtype=np.float64)
+    print(f"  Final symmetry plane: x = {current_c:.2f}")
+    
+    return final_ma_mirror, result_icp.transformation
+
+
+def trans_sacrum_ptc(pcd, poly_list):
+    """骶骨对称面估计入口 —— 默认使用迭代法"""
+    try:
+        return trans_sacrum_ptc_iterative(pcd, poly_list)
+    except Exception as e:
+        print(f"  Iterative symmetry failed ({e}), falling back to simple mirror")
+        sacrum_points = np.asarray(pcd.points)
+        center_x = float(np.mean(sacrum_points[:, 0]))
+        
+        ma = np.array([[-1, 0, 0, 2 * center_x],
+                       [0, 1, 0, 0],
+                       [0, 0, 1, 0],
+                       [0, 0, 0, 1]])
+        
+        pcdT = copy.deepcopy(pcd)
+        pcdT.transform(ma)
+        
+        threshold = 200.0
+        trans_init = np.eye(4)
+        
+        result_icp = o3d.pipelines.registration.registration_icp(
+            pcdT, pcd, threshold, trans_init,
+            o3d.pipelines.registration.TransformationEstimationPointToPoint())
+        
+        return ma, result_icp.transformation
+
+
+def preprocess_ptc(ptc, voxel_size=2.0):
+    pcd_down = ptc.voxel_down_sample(voxel_size)
+    pcd_down.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(voxel_size * 2.5, 300))
+    pcd_fpfh = o3d.pipelines.registration.compute_fpfh_feature(pcd_down, o3d.geometry.KDTreeSearchParamHybrid(voxel_size * 5, 100))
+    return pcd_down, pcd_fpfh
+
+def rigid_regis(source, target, after_list, distance_threshold=10 * 10):
+    source_down, source_feature = preprocess_ptc(source)
+    target_down, target_feature = preprocess_ptc(target)
+    result = o3d.pipelines.registration.registration_ransac_based_on_feature_matching(
+                source_down, target_down, source_feature, target_feature,
+                mutual_filter=False,
+                max_correspondence_distance=distance_threshold,
+                estimation_method=o3d.pipelines.registration.
+                TransformationEstimationPointToPoint(False),
+                ransac_n=3,
+                checkers=[o3d.pipelines.registration.CorrespondenceCheckerBasedOnEdgeLength(0.9),
+                          o3d.pipelines.registration.CorrespondenceCheckerBasedOnDistance(distance_threshold)],
+                criteria=o3d.pipelines.registration.RANSACConvergenceCriteria(
+                   1000000, 0.999))
+    threshold = 50.0
+    result_icp = o3d.pipelines.registration.registration_icp(
+        source_down, target_down, threshold, result.transformation,
+        o3d.pipelines.registration.TransformationEstimationPointToPoint())
+    after_list.append(source_down.transform(result_icp.transformation))
+    return result_icp.transformation
+
+def icp_regis(source, target, threshold):
+    trans_init = np.asarray([[1, 0, 0, 0],
+                             [0, 1, 0, 0],
+                             [0, 0, 1, 0],
+                             [0, 0, 0, 1]])
+    result_icp = o3d.pipelines.registration.registration_icp(
+        source, target, threshold, trans_init,
+        o3d.pipelines.registration.TransformationEstimationPointToPoint())
+    return result_icp.transformation
+
+def trans_polydata(polydata: vtk.vtkPolyData, trans):
+    # Correct VTK way: vtkTransform + SetMatrix(vtk.vtkMatrix4x4)
+    p_transform = vtk.vtkTransform()
+    mat = vtk.vtkMatrix4x4()
+    for i in range(4):
+        for j in range(4):
+            mat.SetElement(i, j, float(trans[i][j]))
+    p_transform.SetMatrix(mat)
+    p_transform_filter = vtk.vtkTransformPolyDataFilter()
+    p_transform_filter.SetInputData(polydata)
+    p_transform_filter.SetTransform(p_transform)
+    p_transform_filter.Update()
+    polydata2 = p_transform_filter.GetOutput()
+    polydata.DeepCopy(polydata2)
+
+def trans_by_face(k, list, model_sym):
+    face_self = o3d.geometry.PointCloud()
+    face_0 = o3d.geometry.PointCloud()
+    for i in range(0, k):
+        frac_face1, frac_face2 = face_extract(list[i], list[k], model_sym)
+        face_0.points = o3d.utility.Vector3dVector(np.concatenate((np.asarray(face_0.points),
+                                                                   np.asarray(frac_face1.points))))
+        face_self.points = o3d.utility.Vector3dVector(np.concatenate((np.asarray(face_self.points),
+                                                                      np.asarray(frac_face2.points))))
+    icp_ma = icp_regis(face_self, face_0, 5.0)
+    return icp_ma
+
+def read_nii(filename):
+    reader = vtk.vtkNIFTIImageReader()
+    reader.SetFileName(filename)
+    reader.Update()
+    return reader
+
+def Nii_Reconstruct_all_label(Image_Path, smoothing_iterations, pass_band, feature_angle):
+    reader1 = read_nii(Image_Path)
+    a, b = reader1.GetOutput().GetScalarRange()
+    polylist = []
+    for j in range(1, int(b)+1):
+        contour = get_mc_contour(reader1, j)
+        smoothe = smoothing(smoothing_iterations, pass_band, feature_angle, contour)
+        polydata = vtk.vtkPolyData()
+        polydata = smoothe.GetOutput()
+        polylist.append(polydata)
+    return polylist
+
+def pelvis_regis(rebuild_path, right_list_cla, left_list_cla):
+    reduction_poly_list = []
+    pelvis_polydata_list = Nii_Reconstruct_all_label(rebuild_path, 50, 0.005, 180)
+    right_list = []
+    left_list = []
+    sacrum_list = []
+    polylist = []
+
+    for i in range(0, len(right_list_cla)):
+        cla = right_list_cla[i] - 1
+        right_list.append(pelvis_polydata_list[cla])
+
+    for i in range(0, len(left_list_cla)):
+        cla = left_list_cla[i] - 1
+        left_list.append(pelvis_polydata_list[cla])
+
+    sacrum_list.append(pelvis_polydata_list[0])
+
+    if len(left_list) <= len(right_list):
+        ptclist = stl2ptd_list(right_list)
+        polylist = right_list
+        model_ptc = stl2ptd_onefile(left_list)
+    else:
+        ptclist = stl2ptd_list(left_list)
+        polylist = left_list
+        model_ptc = stl2ptd_onefile(right_list)
+
+    size_order = sorted(range(len(ptclist)),
+                        key=lambda i: np.asarray(ptclist[i].points).shape[0],
+                        reverse=True)
+    ptclist = [ptclist[i] for i in size_order]
+    polylist = [polylist[i] for i in size_order]
+
+    sacrum_ptc = stl2ptd_onefile(sacrum_list)
+    ma1, trans_ma = trans_sacrum_ptc(sacrum_ptc, sacrum_list)
+
+    ptc_after_list = []
+    model_sym = copy.deepcopy(model_ptc)
+    model_sym.transform(ma1)
+    model_sym.transform(trans_ma)
+
+    tra_matrix = []
+    for k in range(0, len(polylist)):
+        trans = rigid_regis(ptclist[k], model_sym, ptc_after_list)
+        trans_polydata(polylist[k], trans)
+        tra = np.asarray(trans)
+        tra_matrix.append(tra)
+
+    for k in range(1, len(polylist)):
+        icp_ma = trans_by_face(k, ptc_after_list, model_sym)
+        ptc_after_list[k] = ptc_after_list[k].transform(icp_ma)
+        trans_polydata(polylist[k], icp_ma)
+        tra2 = np.asarray(icp_ma)
+        tra_matrix[k] = np.matmul(tra_matrix[k], tra2)
+
+    appendfilter = vtk.vtkAppendPolyData()
+    for k in range(0, len(polylist)):
+        appendfilter.AddInputData(polylist[k])
+        appendfilter.Update()
+    cleanfilter = vtk.vtkCleanPolyData()
+    cleanfilter.SetInputConnection(appendfilter.GetOutputPort())
+    cleanfilter.Update()
+    reduction_poly_list.append(cleanfilter.GetOutput())
+
+    frac_pcds = []
+    for k in range(0, len(ptc_after_list)):
+        k_points = []
+        for i in range(0, len(ptc_after_list)):
+            if i != k:
+                _, frac_face2 = face_extract(ptc_after_list[i], ptc_after_list[k], model_sym)
+                if np.asarray(frac_face2.points).shape[0] > 0:
+                    k_points.append(np.asarray(frac_face2.points))
+        face_self = o3d.geometry.PointCloud()
+        if len(k_points) > 0:
+            face_self.points = o3d.utility.Vector3dVector(np.concatenate(k_points, axis=0))
+        frac_pcds.append(face_self)
+
+    appendfilter = vtk.vtkAppendPolyData()
+    for k in range(len(reduction_poly_list)):
+        appendfilter.AddInputData(reduction_poly_list[k])
+        appendfilter.Update()
+    cleanfilter = vtk.vtkCleanPolyData()
+    cleanfilter.SetInputConnection(appendfilter.GetOutputPort())
+    cleanfilter.Update()
+    reduction_poly_list.append(cleanfilter.GetOutput())
+
+    return cleanfilter.GetOutput(), polylist, frac_pcds

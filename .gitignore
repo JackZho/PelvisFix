@@ -1,0 +1,43 @@
+# 数据集（体积过大，不纳入版本控制）
+01_FractureCT/
+02_AnatomyCT/
+04_ReductionGT/
+04_Papers/
+05_Results/
+
+# 运行输出与临时文件
+output/
+tempt/
+*.nii
+*.nii.gz
+*.nrrd
+*.mha
+*.stl
+*.obj
+*.vtk
+*.npz
+*.pth
+*.pt
+*.ckpt
+*.zip
+*.tar
+*.gz
+
+# 第三方基线代码（含独立 .git，应单独拉取）
+03_Baselines/
+
+# Python 缓存与本地环境
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# 本地调试/环境临时产物
+_pip.ini
+_env_check.py
+_env_check_result.txt
+
+# 论文原文（版权原因不公开）
+*.pdf
+An End-to-End Geometry-Based Pipeline*
