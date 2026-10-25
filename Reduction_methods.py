@@ -404,3 +404,79 @@ def pelvis_regis(rebuild_path, right_list_cla, left_list_cla):
     reduction_poly_list.append(cleanfilter.GetOutput())
 
     return cleanfilter.GetOutput(), polylist, frac_pcds
+
+
+def pelvis_regis_polylist(frag_dict):
+    """
+    直接在碎片网格上执行论文 Stage II 复位，返回每个碎片的 4x4 变换。
+
+    与 pelvis_regis 的差别：跳过 Stage I 的标签体素重建，输入是
+    {frag_id: vtkPolyData}（frag_id 1-100 骶骨，101-200 左髂，201-300 右髂）。
+
+    Returns:
+        transforms: {frag_id: 4x4}，把碎片从骨折位姿映射到复位位姿
+        reduced_poly: 合并后的复位骨盆网格
+    """
+    sacrum, left, right = [], [], []
+    for fid, poly in frag_dict.items():
+        if 1 <= fid <= 100:
+            sacrum.append((fid, poly))
+        elif 101 <= fid <= 200:
+            left.append((fid, poly))
+        elif 201 <= fid <= 300:
+            right.append((fid, poly))
+
+    if len(sacrum) == 0 or (len(left) == 0 and len(right) == 0):
+        raise ValueError("碎片分组不完整：需要骶骨与至少一侧髂骨")
+
+    # 患侧 = 碎片更多的一侧；健侧作为镜像模板
+    if len(left) <= len(right):
+        fractured, model = right, left
+    else:
+        fractured, model = left, right
+    if len(model) == 0:
+        raise ValueError("健侧没有完整骨块，无法镜像复位")
+
+    fractured.sort(key=lambda t: t[1].GetNumberOfPoints(), reverse=True)
+    model_poly_list = [p for _, p in model]
+    sacrum_poly_list = [p for _, p in sacrum]
+
+    ptclist = [single_ptc(p) for _, p in fractured]
+    model_ptc = stl2ptd_onefile(model_poly_list)
+    sacrum_ptc = stl2ptd_onefile(sacrum_poly_list)
+
+    # 1) 骶骨对称面估计（迭代）
+    ma1, trans_ma = trans_sacrum_ptc(sacrum_ptc, sacrum_poly_list)
+
+    # 2) 健侧镜像模板
+    model_sym = copy.deepcopy(model_ptc)
+    model_sym.transform(ma1)
+    model_sym.transform(trans_ma)
+
+    # 3) 患侧碎片逐个镜像粗配准（按体积/点数降序）
+    ptc_after_list = []
+    tra_matrix = []
+    for k in range(len(fractured)):
+        trans = rigid_regis(ptclist[k], model_sym, ptc_after_list)
+        trans_polydata(fractured[k][1], trans)
+        tra_matrix.append(np.asarray(trans, dtype=np.float64))
+
+    # 4) 断面精配准（从第二块开始，与已归位的碎片断面匹配）
+    for k in range(1, len(fractured)):
+        icp_ma = trans_by_face(k, ptc_after_list, model_sym)
+        ptc_after_list[k] = ptc_after_list[k].transform(icp_ma)
+        trans_polydata(fractured[k][1], icp_ma)
+        tra_matrix[k] = np.matmul(tra_matrix[k], np.asarray(icp_ma, dtype=np.float64))
+
+    transforms = {fractured[k][0]: tra_matrix[k] for k in range(len(fractured))}
+
+    appendfilter = vtk.vtkAppendPolyData()
+    for _, poly in fractured:
+        appendfilter.AddInputData(poly)
+    for _, poly in model:
+        appendfilter.AddInputData(poly)
+    appendfilter.Update()
+    cleanfilter = vtk.vtkCleanPolyData()
+    cleanfilter.SetInputConnection(appendfilter.GetOutputPort())
+    cleanfilter.Update()
+    return transforms, cleanfilter.GetOutput()
