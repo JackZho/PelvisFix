@@ -36,38 +36,73 @@ ILIUM_A = {5, 6, 7, 8, 9, 10}
 ILIUM_B = {11, 12, 13, 14}
 
 
-def to_pengwin_label(pred_path, out_path):
-    """14 类 → PENGWIN 编码；返回 (类别映射, 骨骶骨块数, 两组髂骨块数)"""
+def side_stats(arr, classes):
+    """返回 (平均 x, 类别数, 最大类别占比)"""
+    present = [c for c in sorted(classes) if (arr == c).any()]
+    if not present:
+        return None, 0, 0.0
+    mask = np.isin(arr, present)
+    total = int(mask.sum())
+    largest = max(int((arr == c).sum()) for c in present)
+    x = float(np.nonzero(mask)[2].mean())
+    return x, len(present), (largest / total if total else 0.0)
+
+
+def to_pengwin_label(pred_path, out_path, intact_ratio=0.85):
+    """14 类 → PENGWIN 编码。
+
+    论文方法只适用于"骶骨完整 + 单侧无名骨骨折"。仅凭预测判定适用范围时，
+    用「模板侧最大骨块占该侧体积的比例」比用碎片计数稳健：健侧被过分割成
+    2 块时，最大块仍占绝大多数体积，不应因此判成双侧骨折。
+
+    Returns:
+        (映射, 骶骨块数, 患侧块数, 模板侧块数, 模板侧最大块占比, 判定说明)
+    """
     img = sitk.ReadImage(pred_path)
     arr = sitk.GetArrayFromImage(img).astype(np.int32)
 
-    def mean_x(classes):
-        mask = np.isin(arr, list(classes))
-        if not mask.any():
-            return None, 0
-        return float(np.nonzero(mask)[2].mean()), len(
-            [c for c in classes if (arr == c).any()])
-
-    xa, na = mean_x(ILIUM_A)
-    xb, nb = mean_x(ILIUM_B)
+    xa, na, ra = side_stats(arr, ILIUM_A)
+    xb, nb, rb = side_stats(arr, ILIUM_B)
     a_is_left = (xb is None) or (xa is not None and xa > xb)
+
+    # 两侧都无骨块 → 无法复位
+    if na == 0 and nb == 0:
+        raise ValueError('未预测到任何髂骨')
+    # 只有一侧有骨块
+    if na == 0 or nb == 0:
+        template_is_a = nb > 0
+        ratio_t = rb if nb > 0 else ra
+        n_frac = na if nb > 0 else nb
+    else:
+        # 最大骨块占比更高的一侧视为完整健侧（模板侧）
+        template_is_a = ra >= rb
+        ratio_t = max(ra, rb)
+        n_frac = nb if template_is_a else na
+
+    if ratio_t < intact_ratio:
+        raise ValueError(
+            f'模板侧不完整（最大块占比 {ratio_t:.2f} < {intact_ratio}），疑似双侧骨折')
+    if n_frac < 2:
+        raise ValueError(f'患侧只有 {n_frac} 块，未检出不连续')
+
+    n_sacrum = len([c for c in SACRUM if (arr == c).any()])
 
     mapping = {}
     for c in sorted(SACRUM):
         if (arr == c).any():
             mapping[c] = c
     next_left, next_right = 11, 21
-    for c in sorted(ILIUM_A):
-        if (arr == c).any():
-            mapping[c] = next_left if a_is_left else next_right
-            if a_is_left:
-                next_left += 1
-            else:
-                next_right += 1
-    for c in sorted(ILIUM_B):
-        if (arr == c).any():
-            mapping[c] = next_left if not a_is_left else next_right
-            if not a_is_left:
+    for group, is_a in ((ILIUM_A, True), (ILIUM_B, False)):
+        present = [c for c in sorted(group) if (arr == c).any()]
+        if not present:
+            continue
+        if (is_a == template_is_a):
+            # 模板侧：把过分割出的次级块并回最大块，保证 Stage II 按数量判患侧时不混淆
+            keep = max(present, key=lambda c: int((arr == c).sum()))
+            present = [keep]
+        for c in present:
+            mapping[c] = next_left if (is_a == a_is_left) else next_right
+            if is_a == a_is_left:
                 next_left += 1
             else:
                 next_right += 1
@@ -79,10 +114,7 @@ def to_pengwin_label(pred_path, out_path):
     result.CopyInformation(img)
     sitk.WriteImage(result, out_path, useCompression=True)
 
-    n_sacrum = len([c for c in SACRUM if (arr == c).any()])
-    n_a = len([c for c in ILIUM_A if (arr == c).any()])
-    n_b = len([c for c in ILIUM_B if (arr == c).any()])
-    return mapping, n_sacrum, (n_a, n_b)
+    return mapping, n_sacrum
 
 
 def main():
@@ -106,22 +138,19 @@ def main():
         label_path = os.path.join(args.out_dir, f'{cid}_pengwin.nii.gz')
         start = time.time()
         try:
-            mapping, n_sacrum, (n_a, n_b) = to_pengwin_label(path, label_path)
+            mapping, n_sacrum = to_pengwin_label(path, label_path)
             if n_sacrum > 1:
                 raise ValueError(f'骶骨骨折（{n_sacrum} 块），论文方法只支持单侧无名骨骨折')
-            if n_a == 0 or n_b == 0:
-                raise ValueError(f'缺少一侧髂骨（A{n_a} / B{n_b}）')
-            if min(n_a, n_b) > 1:
-                raise ValueError(f'双侧髂骨均骨折（A{n_a} / B{n_b}）')
 
             fmt_path, right_ids, left_ids = adapt_fragment_label(
                 label_path, os.path.join(args.out_dir, f'{cid}_paper.nii.gz'))
             output_poly, polylist, frac_pcds = pelvis_regis(
                 fmt_path, right_ids, left_ids)
             n_points = output_poly.GetNumberOfPoints()
-            msg = (f'ok  A{n_a}/B{n_b}  碎块{len(right_ids) + len(left_ids)}  '
-                   f'复位网格 {n_points} 点  {time.time() - start:.0f}s')
-            summary.append((cid, 'ok', len(right_ids) + len(left_ids), ''))
+            n_frag = len(right_ids) + len(left_ids)
+            msg = (f'ok  碎块{n_frag}  复位网格 {n_points} 点  '
+                   f'{time.time() - start:.0f}s')
+            summary.append((cid, 'ok', n_frag, ''))
         except Exception as exc:  # noqa: BLE001
             msg = f'skip: {exc}'
             summary.append((cid, 'skip', 0, str(exc)))
