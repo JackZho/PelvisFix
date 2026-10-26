@@ -216,6 +216,15 @@ def main():
     for fold in range(5):
         if fold in DONE_FOLDS:
             continue
+        if already_in_summary(fold):
+            rows = {r['variant']: r for r in csv.DictReader(open(SUMMARY, encoding='utf-8'))
+                    if r['fold'] == str(fold)}
+            state['folds'][fold]['status'] = '已完成'
+            state['folds'][fold]['epoch'] = EPOCHS
+            state['folds'][fold]['dice_raw'] = float(rows['raw']['dice'])
+            state['folds'][fold]['dice_post'] = float(rows['post']['dice'])
+            write_progress(state)
+            continue
         val_ids = folds[fold][1]
         if not fold_checkpoint_done(fold):
             state['folds'][fold]['status'] = '训练中'
