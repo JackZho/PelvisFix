@@ -23,3 +23,12 @@ class nnUNetTrainerStage1Quick(nnUNetTrainer):
         self.num_epochs = 80
         self.num_iterations_per_epoch = 100
         self.num_val_iterations_per_epoch = 20
+
+    def perform_actual_validation(self, save_probabilities: bool = False):
+        """跳过 nnU-Net 训练结束时的全量验证。
+
+        Windows 上 20 例滑窗推理后的指标汇总会触发 "paging file is too small"（error 1450），
+        而本项目的 Stage I 评测统一走 evaluate_stage1.py（Hungarian 实例匹配），
+        因此这里直接跳过，避免每折训练结束都白跑 40 分钟再崩溃。
+        """
+        self.print_to_log_file('skip perform_actual_validation (use evaluate_stage1.py)')
