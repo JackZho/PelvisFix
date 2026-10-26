@@ -32,6 +32,10 @@ PROGRESS = os.path.join(OUT, 'stage1_5fold_progress.md')
 SUMMARY = os.path.join(OUT, 'stage1_5fold_summary.csv')
 TRAINER = 'nnUNetTrainerStage1Quick'
 EPOCHS = 80
+# nnUNetv2_predict 的模块入口只有 demo 代码，必须走 conda 环境里的同名可执行文件
+PREDICT_EXE = os.path.join(os.path.dirname(sys.executable), 'nnUNetv2_predict.exe')
+if not os.path.exists(PREDICT_EXE):
+    PREDICT_EXE = 'nnUNetv2_predict'
 # fold 0 已训练完成（2026-10-25 16:29），其权重与验证结果直接复用
 DONE_FOLDS = {0}
 
@@ -112,7 +116,7 @@ def predict_fold(fold, val_ids, tag='raw'):
             dst = os.path.join(in_dir, f'{cid}_0000.nii.gz')
             if not os.path.exists(dst):
                 shutil.copy(os.path.join(RAW, 'imagesTr', f'{cid}_0000.nii.gz'), dst)
-        cmd = [sys.executable, '-m', 'nnunetv2.inference.predict_from_raw_data',
+        cmd = [PREDICT_EXE,
                '-i', in_dir, '-o', out_dir, '-d', '501', '-c', '2d', '-f', str(fold),
                '-tr', TRAINER, '-chk', 'checkpoint_best.safetensors',
                '-npp', '1', '-nps', '1']
@@ -181,27 +185,39 @@ def pool_all():
     return '\n'.join(out)
 
 
+def fold_checkpoint_done(fold):
+    """训练是否真的完成：nnU-Net 2.5 的 checkpoint 后缀是 .safetensors，不是 .pth"""
+    return bool(glob.glob(os.path.join(RESULTS, f'fold_{fold}', 'checkpoint_final*')))
+
+
+def already_in_summary(fold):
+    if not os.path.exists(SUMMARY):
+        return False
+    with open(SUMMARY, newline='', encoding='utf-8') as f:
+        return any(r['fold'] == str(fold) for r in csv.DictReader(f))
+
+
 def main():
     folds = fold_ids()
     state = {'folds': {k: {'status': 'pending', 'epoch': 0} for k in range(5)},
              'action': '初始化'}
     state['folds'][0]['status'] = '已完成（复用早前权重）'
 
-    # fold 0 已有结果：补登汇总表
-    if os.path.exists(os.path.join(OUT, 'stage1_eval_nnunet_fold0val.csv')):
+    # fold 0 已有结果：补登汇总表（只登一次）
+    if (not already_in_summary(0)
+            and os.path.exists(os.path.join(OUT, 'stage1_eval_nnunet_fold0val.csv'))):
         append_summary(0, 'raw', evaluate(os.path.join(OUT, 'stage1_nnunet'),
                                           folds[0][1], os.path.join(OUT, 'stage1_eval_nnunet_fold0val.csv')))
         append_summary(0, 'post', evaluate(os.path.join(OUT, 'stage1_nnunet_post'),
                                            folds[0][1], os.path.join(OUT, 'stage1_eval_nnunet_post_fold0val.csv')))
-        state['folds'][0]['dice_raw'] = 0.585
-        state['folds'][0]['dice_post'] = 0.582
+    state['folds'][0]['dice_raw'] = 0.585
+    state['folds'][0]['dice_post'] = 0.582
 
     for fold in range(5):
         if fold in DONE_FOLDS:
             continue
         val_ids = folds[fold][1]
-        ckpt = os.path.join(RESULTS, f'fold_{fold}', 'checkpoint_final.pth')
-        if not os.path.exists(ckpt):
+        if not fold_checkpoint_done(fold):
             state['folds'][fold]['status'] = '训练中'
             state['action'] = f'fold {fold}：nnU-Net 2d 训练（{EPOCHS} epoch）'
             write_progress(state)
@@ -217,10 +233,14 @@ def main():
                     state['folds'][fold]['epoch_time'] = f'{avg:.0f}s' if avg else '-'
                     write_progress(state)
                 time.sleep(30)
-            if not os.path.exists(ckpt):
-                state['folds'][fold]['status'] = '训练失败'
+            if not fold_checkpoint_done(fold):
+                state['folds'][fold]['status'] = '训练失败（无 checkpoint_final）'
                 write_progress(state)
                 return
+        else:
+            ep, avg = latest_epoch(fold)
+            state['folds'][fold]['epoch'] = ep or EPOCHS
+            state['folds'][fold]['epoch_time'] = f'{avg:.0f}s' if avg else '-'
         state['folds'][fold]['status'] = '推理中'
         state['folds'][fold]['epoch'] = EPOCHS
         state['action'] = f'fold {fold}：在 {len(val_ids)} 例验证集上推理'
